@@ -9,3 +9,13 @@ gym.register(
         "env_cfg_entry_point": f"{__name__}.toy_blocks_collection_env_cfg:ToyBlocksCollectionEnvCfg",
     },
 )
+
+# Collection-only variant: block positions, lighting and task wording cover the evaluation range and a margin.
+gym.register(
+    id="HCIS-ToyBlocksCollection-SingleArm-Wide-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.toy_blocks_collection_wide_env_cfg:ToyBlocksCollectionWideEnvCfg",
+    },
+)

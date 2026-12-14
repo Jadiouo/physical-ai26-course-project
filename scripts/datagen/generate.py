@@ -24,6 +24,7 @@ if multiprocessing.get_start_method() != "spawn":
     multiprocessing.set_start_method("spawn", force=True)
 
 import argparse
+import json
 import os
 import signal
 import time
@@ -51,6 +52,16 @@ parser.add_argument("--use_lerobot_recorder", action="store_true", help="Whether
 parser.add_argument("--lerobot_dataset_repo_id", type=str, default=None, help="Lerobot Dataset repository ID.")
 parser.add_argument("--lerobot_dataset_fps", type=int, default=60, help="Lerobot Dataset frames per second (one frame per env.step at 60 Hz).")
 
+parser.add_argument(
+    "--success_from_env",
+    action="store_true",
+    help=(
+        "Judge each episode (and so decide which ones are saved) with the task's own success termination "
+        "(storage-box frame ranges, the same as evaluation) instead of the state machine's world-axis box. "
+        "Default off: the state machine judges."
+    ),
+)
+
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
 
@@ -74,6 +85,7 @@ from simulator.datagen.state_machine.toy_blocks_collection import ToyBlocksColle
 TASK_REGISTRY = {
     "HCIS-CupStacking-SingleArm-v0": (CupStackingStateMachine, "keyboard"),
     "HCIS-ToyBlocksCollection-SingleArm-v0": (ToyBlocksCollectionStateMachine, "keyboard"),
+    "HCIS-ToyBlocksCollection-SingleArm-Wide-v0": (ToyBlocksCollectionStateMachine, "keyboard"),
     "HCIS-CutleryArrangement-SingleArm-v0": (CutleryArrangementStateMachine, "keyboard"),
 }
 
@@ -193,6 +205,34 @@ def _any_object_fell(env, object_names, z_threshold: float) -> bool:
     return False
 
 
+def _snapshot_xy(env, object_names) -> dict[str, list[list[float]]]:
+    """Env-local (x, y) of every named object for every env: {name: [[x, y] per env]}."""
+    snap = {}
+    for name in object_names:
+        try:
+            pos = env.scene[name].data.root_pos_w - env.scene.env_origins
+        except KeyError:
+            continue
+        snap[name] = [[round(float(v), 4) for v in row[:2]] for row in pos.cpu().tolist()]
+    return snap
+
+
+def _judgments(env, sm, env_success_term) -> dict[str, list[bool]]:
+    """Read-only: the state machine's own and the env's judgment of every env (for the log; not used to decide)."""
+    out: dict[str, list[bool]] = {}
+    try:
+        own = getattr(sm, "own_success_mask", sm.success_mask)
+        out["sm_success"] = own(env).bool().tolist()
+    except Exception:
+        pass
+    if env_success_term is not None:
+        try:
+            out["env_success"] = env_success_term.func(env, **env_success_term.params).bool().tolist()
+        except Exception:
+            pass
+    return out
+
+
 def _on_episode_done(
     env,
     sm,
@@ -279,6 +319,9 @@ def main():
         os.makedirs(output_dir)
 
     env_cfg = parse_env_cfg(task_name, device=args_cli.device, num_envs=args_cli.num_envs)
+    # Keep the task's success termination before _configure_env_cfg replaces it: --success_from_env
+    # and the per-episode log line judge with it.
+    env_success_term = getattr(getattr(env_cfg, "terminations", None), "success", None)
     # Same action space, gravity and gripper settings as scripts/rollout.py.
     env_cfg.use_teleop_device(device)
     env_cfg.seed = args_cli.seed if args_cli.seed is not None else int(time.time())
@@ -302,6 +345,11 @@ def main():
 
     # one-time state machine setup (e.g. FK calibration)
     sm = SMClass()
+    if args_cli.success_from_env:
+        if env_success_term is None or not hasattr(sm, "use_env_success"):
+            raise ValueError(f"--success_from_env is not supported for task '{task_name}'.")
+        sm.use_env_success(env_success_term.func, env_success_term.params)
+        print("[INFO] Episode success is judged by the env success termination (--success_from_env).")
     sm.setup(env)
     env.reset()
     sm.reset()
@@ -334,10 +382,14 @@ def main():
     original_sigint_handler = signal.signal(signal.SIGINT, signal_handler)
     cnt = 1
     success_ID = []
+    # Initial xy of the blocks of the running episode, read after its first step (set again after every reset).
+    init_xy: dict = {"snap": None}
     try:
         while simulation_app.is_running() and not simulation_app.is_exiting() and not interrupted:
             with torch.inference_mode():
                 if sm.is_episode_done:
+                    episode_init = init_xy["snap"]
+                    judged = _judgments(env, sm, env_success_term)
                     (
                         next_episode_idx,
                         current_recorded_demo_count,
@@ -354,7 +406,22 @@ def main():
                         current_recorded_demo_count,
                         start_record_state,
                     )
-                    for success in successes:
+                    init_xy["snap"] = None
+                    for env_id, success in enumerate(successes):
+                        if episode_init is not None:
+                            # One JSON line per episode, kept for failures too (the dataset only holds successes).
+                            print(
+                                "[EpisodeInit] "
+                                + json.dumps(
+                                    {
+                                        "episode": cnt,
+                                        "env": env_id,
+                                        "success": bool(success),
+                                        **{k: bool(v[env_id]) for k, v in judged.items() if env_id < len(v)},
+                                        "pos": {n: xy[env_id] for n, xy in episode_init.items()},
+                                    }
+                                )
+                            )
                         if success:
                             print(f"\033[92m[Data Usage]{cnt}/{len(episodes)} success.\033[0m")
                             success_ID.append(cnt)
@@ -373,6 +440,10 @@ def main():
                     actions = sm.get_action(env)
                     env.step(actions)
                     sm.advance()
+                    if init_xy["snap"] is None:
+                        init_xy["snap"] = _snapshot_xy(
+                            env, getattr(env.cfg, "tracked_object_names", None) or fall_check_object_names
+                        )
 
                     if fall_check_object_names and _any_object_fell(
                         env, fall_check_object_names, _FALL_THRESHOLD_Z

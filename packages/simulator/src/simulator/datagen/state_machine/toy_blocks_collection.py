@@ -198,6 +198,7 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
         self._current_object_idx: int = 0
         self._event: int = 0
         self._events_dt: list[int] = list(_PHASE_DURATIONS_PER_OBJECT) * len(_OBJECT_NAMES)
+        self._env_success: tuple | None = None  # (func, params) of the env success term; see use_env_success
 
     # ------------------------------------------------------------------
     # StateMachineBase interface
@@ -234,8 +235,24 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
         env.scene.update(dt=env.physics_dt)
         self._rest_ee_pos_w = self._ee_pos_w(robot).clone()
 
+    def use_env_success(self, func, params: dict) -> None:
+        """Judge success with the env's success termination instead of this machine's own box.
+
+        ``func`` and ``params`` are the ``func`` and ``params`` of the task's success ``TerminationTermCfg``
+        (``toys_in_box`` with the storage box frame ranges). ``generate.py --success_from_env`` passes them in.
+        Default is off: ``success_mask`` then uses the world-axis ranges below, as before.
+        """
+        self._env_success = (func, dict(params))
+
     def success_mask(self, env) -> torch.Tensor:
         """(num_envs,) bool: which envs completed the task."""
+        if self._env_success is not None:
+            func, params = self._env_success
+            return func(env, **params).bool()
+        return self.own_success_mask(env)
+
+    def own_success_mask(self, env) -> torch.Tensor:
+        """(num_envs,) bool, this machine's own judgment: world axes, relative to the box root."""
         storage_pos = env.scene[_STORAGE_BOX_NAME].data.root_pos_w - env.scene.env_origins
         done = torch.ones(env.num_envs, dtype=torch.bool, device=env.device)
         for obj_name in _OBJECT_NAMES:
