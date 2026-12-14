@@ -6,7 +6,14 @@
   "robot_base": {"pos": [x, y, z], "rot": [w, x, y, z]}, "fixed_objects": {"<name>": {"pos": ..., "rot": ...}, ...}}``;
 * then one line per episode: ``{"type": "episode", "episode": 0, "status": "succeeded" | "failed" | "aborted",
   "factors": {"object_position": {"<name>": [x, y, z], ...}, "lighting": {"<light>": [intensity, color_temperature]}},
-  "instruction": "<the episode's task text>"}``.
+  "instruction": "<the episode's task text>", "final": {...}}``.
+
+``final`` (optional, written only for counted episodes that ended by success or time out) is the state at the
+moment the episode ended, read just before the env resets: ``{"object_position": {"<name>": [x, y, z]},
+"box_offset": {"<name>": [x, y, z]}, "in_box": {"<name>": bool}, "all_in_box": bool, "steps": N}``.
+``object_position`` is in the same frame as ``factors.object_position``; ``box_offset`` is each object's root
+relative to the storage box root, in the box's own frame; ``in_box`` applies the task's success ranges to that
+offset (strict inequalities, as the success termination does). Readers ignore it; it never affects scoring.
 
 Positions are each object's root position right after the reset that starts the
 episode, relative to the env origin, metres: the same frame as the dataset's
@@ -57,10 +64,19 @@ class RolloutLogWriter:
         self._file = self.path.open("w")
         self._write({"type": "header", "version": ROLLOUT_LOG_VERSION, **header})
 
-    def write_episode(self, episode: int, status: str, factors: dict[str, dict], instruction: str | None = None) -> None:
+    def write_episode(
+        self,
+        episode: int,
+        status: str,
+        factors: dict[str, dict],
+        instruction: str | None = None,
+        final: dict | None = None,
+    ) -> None:
         record = {"type": "episode", "episode": episode, "status": status, "factors": factors}
         if instruction is not None:
             record["instruction"] = instruction
+        if final is not None:
+            record["final"] = final
         self._write(record)
 
     def flush(self) -> None:
@@ -106,3 +122,30 @@ def asset_pose(scene, name: str, env_id: int = 0) -> dict[str, list[float]]:
         "pos": (data.root_pos_w[env_id] - scene.env_origins[env_id]).tolist(),
         "rot": data.root_quat_w[env_id].tolist(),
     }
+
+
+def in_ranges(offset: list[float], ranges: list[tuple[float, float]]) -> bool:
+    """True if every coordinate lies strictly inside its (low, high): the comparison of the toy blocks success termination."""
+    return all(low < value < high for value, (low, high) in zip(offset, ranges))
+
+
+def final_record(
+    positions: dict[str, list[float]],
+    box_offsets: dict[str, list[float]] | None,
+    ranges: list[tuple[float, float]] | None,
+    steps: int,
+) -> dict:
+    """The ``final`` entry of one episode line.
+
+    ``positions``/``box_offsets`` map object name to [x, y, z] at the moment the episode ended. ``in_box`` and
+    ``all_in_box`` are left out when the task has no box ranges (``box_offsets`` or ``ranges`` is None).
+    """
+    final: dict = {"object_position": positions}
+    if box_offsets is not None:
+        final["box_offset"] = box_offsets
+        if ranges is not None:
+            in_box = {name: in_ranges(offset, ranges) for name, offset in box_offsets.items()}
+            final["in_box"] = in_box
+            final["all_in_box"] = all(in_box.values())
+    final["steps"] = int(steps)
+    return final

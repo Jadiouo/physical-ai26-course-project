@@ -193,7 +193,14 @@ import leisaac  # noqa: F401
 import simulator.tasks  # noqa: F401
 from simulator.tasks.external import resolve_task
 from simulator import FRANKA_JOINT_NAMES
-from simulator.utils.rollout_log import RolloutLogWriter, asset_pose, file_sha256, start_factors
+from simulator.utils.rollout_log import (
+    RolloutLogWriter,
+    asset_pose,
+    file_sha256,
+    final_record,
+    object_positions,
+    start_factors,
+)
 
 
 def setup_dual_viewports():
@@ -607,6 +614,69 @@ def reset_rollout_round(env, episode_start: int):
         env._rollout_explicit_reset = False
 
 
+class FinalStateRecorder:
+    """Reads each counted episode's final object state just before IsaacLab auto-resets the env.
+
+    ``env.step`` resets a finished env before it returns, so the end-of-episode positions are gone by the time
+    ``rollout.py`` sees ``reset_terminated`` / ``reset_time_outs``. This wraps ``env._reset_idx`` and, for every
+    env that is not being explicitly reset, copies the state that the success termination just judged. Only the
+    first end of each env in a round is kept (the same latch as ``done_mask``). Read-only: it changes no
+    scoring, observation or action.
+    """
+
+    def __init__(self, env, env_cfg):
+        self.env = env
+        self.tracked = list(getattr(env_cfg, "tracked_object_names", None) or [])
+        self.box_name, self.ranges = None, None
+        try:
+            params = env.termination_manager.get_term_cfg("success").params
+            self.box_name = params["storage_box_cfg"].name
+            self.ranges = [tuple(params[k]) for k in ("x_range", "y_range", "z_range")]
+        except (ValueError, KeyError, AttributeError):
+            print("[rollout] no box-frame success ranges found; the 'final' log entry will omit in_box", flush=True)
+        self.batch = 0
+        self.records: dict[int, dict] = {}
+        original = env._reset_idx
+
+        def reset_idx(env_ids):
+            if not getattr(env, "_rollout_explicit_reset", False):
+                self.capture(env_ids)
+            return original(env_ids)
+
+        env._reset_idx = reset_idx
+
+    def begin_round(self, batch: int) -> None:
+        self.batch = batch
+        self.records = {}
+
+    def capture(self, env_ids) -> None:
+        ids = [int(i) for i in env_ids]
+        ids = [i for i in ids if i < self.batch and i not in self.records]
+        if not ids:
+            return
+        scene = self.env.scene
+        # Same call and frame as factors.object_position (root position relative to the env origin).
+        positions = object_positions(scene, ids, self.tracked)
+        offsets = None
+        if self.box_name is not None:
+            from isaaclab.utils.math import quat_apply_inverse  # as the success termination
+
+            box = scene[self.box_name]
+            box_pos, box_quat = box.data.root_pos_w[ids], box.data.root_quat_w[ids]
+            offsets = {
+                name: quat_apply_inverse(box_quat, scene[name].data.root_pos_w[ids] - box_pos).tolist()
+                for name in positions
+            }
+        steps = self.env.episode_length_buf[ids].tolist()
+        for k, env_id in enumerate(ids):
+            self.records[env_id] = final_record(
+                {name: values[k] for name, values in positions.items()},
+                None if offsets is None else {name: values[k] for name, values in offsets.items()},
+                self.ranges,
+                steps[k],
+            )
+
+
 def main():
     task_id = resolve_task(args_cli.task)
     args_cli.task = task_id
@@ -692,6 +762,7 @@ def main():
     # FIRST outcome (success vs. time out) via `done_mask`.
     num_envs = env.num_envs
     success_count, episodes_done = 0, 0
+    final_states = FinalStateRecorder(env, env_cfg)
     # The first round starts from the reset above, which already produced obs_dict.
     needs_reset = False
     while simulation_app.is_running():
@@ -715,6 +786,7 @@ def main():
         # Initial positions, lighting, and instructions of this round's episodes, right after reset.
         with torch.inference_mode():
             round_factors = start_factors(env.scene, env_cfg, range(batch))
+        final_states.begin_round(batch)
         language_instruction = instructions()
         for offset, factors in enumerate(round_factors):
             episode_index = episodes_done + offset
@@ -756,7 +828,10 @@ def main():
         for e in range(batch):
             status = "succeeded" if success_mask[e] else "failed" if done_mask[e] else "aborted"
             instruction = language_instruction[e] if isinstance(language_instruction, list) else language_instruction
-            rollout_log.write_episode(episodes_done + e, status, round_factors[e], instruction)
+            final = final_states.records.get(e)
+            if status == "succeeded" and final is not None and final.get("all_in_box") is False:
+                print(f"[rollout] warning: episode {episodes_done + e} succeeded but a block is outside the box ranges", flush=True)
+            rollout_log.write_episode(episodes_done + e, status, round_factors[e], instruction, final=final)
         rollout_log.flush()
 
         round_success = int(success_mask[:batch].sum().item())
