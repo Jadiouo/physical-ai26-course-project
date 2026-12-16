@@ -157,6 +157,19 @@ parser.add_argument(
         " episodes concurrently; the policy is batched across envs and reset between rounds."
     ),
 )
+parser.add_argument(
+    "--record_dir",
+    type=str,
+    default=None,
+    help="If set, save env 0's policy camera images (cameras side by side) of every counted episode here as PNGs"
+    " plus an mp4, named ep<NNN>_<succeeded|failed|aborted>. Default: record nothing.",
+)
+parser.add_argument(
+    "--record_every",
+    type=int,
+    default=5,
+    help="With --record_dir: keep one frame every this many env steps (the last frame is always kept).",
+)
 
 
 AppLauncher.add_app_launcher_args(parser)
@@ -763,6 +776,17 @@ def main():
     num_envs = env.num_envs
     success_count, episodes_done = 0, 0
     final_states = FinalStateRecorder(env, env_cfg)
+    recorder = None
+    if args_cli.record_dir:
+        from rollout_record import EpisodeRecorder
+
+        recorder = EpisodeRecorder(
+            args_cli.record_dir,
+            args_cli.record_every,
+            list(policy.camera_keys),
+            fps=1.0 / (env.step_dt * max(1, args_cli.record_every)),
+        )
+        print(f"[rollout] recording env 0 to {args_cli.record_dir} every {args_cli.record_every} steps", flush=True)
     # The first round starts from the reset above, which already produced obs_dict.
     needs_reset = False
     while simulation_app.is_running():
@@ -804,6 +828,10 @@ def main():
         # slow/failed extra env cannot keep the round alive or affect results.
         done_mask[batch:] = True
 
+        if recorder is not None:
+            recorder.begin(episodes_done)
+        record_step = 0
+
         while simulation_app.is_running():
             with torch.inference_mode():
                 if controller.reset_state:
@@ -813,6 +841,9 @@ def main():
                 policy_obs_dict = preprocess_obs_dict(
                     obs_dict["policy"], language_instruction
                 )
+                if recorder is not None and not bool(done_mask[0]):
+                    recorder.add(record_step, policy_obs_dict)
+                record_step += 1
                 actions = policy.get_action(policy_obs_dict).to(env.device)
                 obs_dict, _, reset_terminated, reset_time_outs, _ = env.step(actions)
 
@@ -824,6 +855,9 @@ def main():
                     break
                 if rate_limiter:
                     rate_limiter.sleep(env)
+
+        if recorder is not None:
+            recorder.finish("succeeded" if success_mask[0] else "failed" if done_mask[0] else "aborted")
 
         for e in range(batch):
             status = "succeeded" if success_mask[e] else "failed" if done_mask[e] else "aborted"
